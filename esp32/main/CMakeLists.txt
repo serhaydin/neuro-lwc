@@ -13,7 +13,9 @@ idf_component_register(
         "${REPO_ROOT}"
         "${REPO_ROOT}/third_party/ascon/ref"
         "${REPO_ROOT}/third_party/ascon/include"
-    PRIV_REQUIRES mbedtls esp_timer
+    PRIV_REQUIRES
+        mbedtls esp_timer protocol_examples_common
+        nvs_flash esp_netif esp_event esp_hw_support lwip
 )
 
 set_source_files_properties("${REPO_ROOT}/test_ascon.c" PROPERTIES
