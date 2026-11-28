@@ -8,11 +8,12 @@ idf_component_register(
         "${REPO_ROOT}/third_party/ascon/ref/aead.c"
         "${REPO_ROOT}/aes_gcm.c"
         "${REPO_ROOT}/test_aes_gcm.c"
+        "${REPO_ROOT}/benchmark_crypto.c"
     INCLUDE_DIRS
         "${REPO_ROOT}"
         "${REPO_ROOT}/third_party/ascon/ref"
         "${REPO_ROOT}/third_party/ascon/include"
-    PRIV_REQUIRES mbedtls
+    PRIV_REQUIRES mbedtls esp_timer
 )
 
 set_source_files_properties("${REPO_ROOT}/test_ascon.c" PROPERTIES
@@ -21,4 +22,8 @@ set_source_files_properties("${REPO_ROOT}/test_ascon.c" PROPERTIES
 
 set_source_files_properties("${REPO_ROOT}/test_aes_gcm.c" PROPERTIES
     COMPILE_DEFINITIONS "main=run_aes_gcm_tests"
+)
+
+set_source_files_properties("${REPO_ROOT}/benchmark_crypto.c" PROPERTIES
+    COMPILE_DEFINITIONS "main=run_crypto_benchmark"
 )
