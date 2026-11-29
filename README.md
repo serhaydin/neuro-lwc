@@ -42,6 +42,39 @@ The default configuration reads four channels at 256 Hz, with
 16 samples per channel in each 62.5 ms window. Each window produces
 a 128-byte EEG payload.
 
+From the repository root, run the following command after placing chb01_01.edf in data/raw/. This generates the 80-window EEG stream embedded by the ESP32 build.
+
+@'
+from pathlib import Path
+
+import numpy as np
+import pyedflib
+
+channels = ("FP1-F7", "F7-T7", "T7-P7", "P7-O1")
+window_count = 80
+samples_per_window = 16
+
+with pyedflib.EdfReader("data/raw/chb01_01.edf") as edf:
+    labels = edf.getSignalLabels()
+    samples = np.stack([
+        edf.readSignal(
+            labels.index(channel),
+            0,
+            window_count * samples_per_window,
+            digital=True,
+        )
+        for channel in channels
+    ])
+
+windows = samples.reshape(len(channels), window_count, samples_per_window)
+payload = windows.transpose(1, 0, 2).astype("<i2").tobytes()
+
+output = Path("data/raw/eeg_stream_80.bin")
+output.write_bytes(payload)
+print(f"Saved {output} ({len(payload)} bytes)")
+'@ | .\.venv\Scripts\python.exe -B -
+
+
 ## Build
 
 1. Open the repository root in CLion as a CMake project.

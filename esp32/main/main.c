@@ -1,7 +1,8 @@
 #include <stdio.h>
-#include "eeg_payload.h"
+#include <stdint.h>
 #include <unistd.h>
 #include <stdbool.h>
+#include "eeg_payload.h"
 #include "aes_gcm.h"
 #include "ascon_aead.h"
 #include "esp_event.h"
@@ -10,6 +11,10 @@
 #include "lwip/sockets.h"
 #include "nvs_flash.h"
 #include "protocol_examples_common.h"
+#include <string.h>
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 _Static_assert(sizeof(eeg_payload) == 128,
                "EEG payload must be 128 bytes");
@@ -18,9 +23,18 @@ int run_ascon_tests(void);
 int run_aes_gcm_tests(void);
 int run_crypto_benchmark(void);
 
+extern const uint8_t eeg_stream_80_start[]
+    __asm__("_binary_eeg_stream_80_bin_start");
+
+extern const uint8_t eeg_stream_80_end[]
+    __asm__("_binary_eeg_stream_80_bin_end");
+
 static void send_encrypted_eeg(int sock,
                                const struct sockaddr_in *destination,
-                               bool use_aes)
+                               bool use_aes,
+                               uint32_t sequence,
+                               const uint8_t *payload,
+                               const uint8_t *nonce_prefix)
 {
     enum { HEADER_BYTES = 12 };
 
@@ -40,18 +54,21 @@ static void send_encrypted_eeg(int sock,
     uint8_t *ciphertext = nonce + nonce_len;
     size_t ciphertext_len = 0;
 
-    esp_fill_random(nonce, nonce_len - 4);
+    const uint32_t sequence_be = htonl(sequence);
+    memcpy(packet, &sequence_be, sizeof(sequence_be));
+    memcpy(nonce, nonce_prefix, nonce_len - sizeof(sequence_be));
+    memcpy(nonce + nonce_len - sizeof(sequence_be),&sequence_be, sizeof(sequence_be));
 
     bool encrypted;
     if (use_aes) {
         encrypted = aes_gcm_encrypt(
             ciphertext, sizeof(eeg_payload) + tag_len, &ciphertext_len,
-            eeg_payload, sizeof(eeg_payload), packet, HEADER_BYTES,
+            payload, sizeof(eeg_payload), packet, HEADER_BYTES,
             key, nonce) == AES_GCM_OK;
     } else {
         encrypted = ascon_aead_encrypt(
             ciphertext, sizeof(eeg_payload) + tag_len, &ciphertext_len,
-            eeg_payload, sizeof(eeg_payload), packet, HEADER_BYTES,
+            payload, sizeof(eeg_payload), packet, HEADER_BYTES,
             key, nonce) == ASCON_AEAD_OK;
     }
 
@@ -66,9 +83,46 @@ static void send_encrypted_eeg(int sock,
                             sizeof(*destination));
     if (sent < 0) {
         perror("sendto");
-    } else {
-        printf("%s: sent %d UDP bytes\n", name, sent);
     }
+}
+
+static void notify_eeg_tick(void *arg)
+{
+    xTaskNotifyGive((TaskHandle_t)arg);
+}
+
+static void send_eeg_stream(int sock,
+                            const struct sockaddr_in *destination,
+                            bool use_aes)
+{
+    const char *name = use_aes ? "AES-GCM" : "Ascon";
+    uint8_t nonce_prefix[ASCON_AEAD_NONCE_BYTES - sizeof(uint32_t)];
+    esp_fill_random(nonce_prefix, sizeof(nonce_prefix));
+
+    const esp_timer_create_args_t timer_args = {
+        .callback = notify_eeg_tick,
+        .arg = xTaskGetCurrentTaskHandle(),
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "eeg_pace",
+    };
+    esp_timer_handle_t timer;
+
+    printf("%s: starting 80-window stream\n", name);
+    ulTaskNotifyTake(pdTRUE, 0);
+    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(timer, 62500));
+
+    for (uint32_t seq = 0; seq < 80; ++seq) {
+        ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
+
+        const uint8_t *window =
+            eeg_stream_80_start + seq * sizeof(eeg_payload);
+        send_encrypted_eeg(sock, destination, use_aes, seq, window, nonce_prefix);
+    }
+
+    ESP_ERROR_CHECK(esp_timer_stop(timer));
+    ESP_ERROR_CHECK(esp_timer_delete(timer));
+    printf("%s: finished processing 80 windows\n", name);
 }
 
 static void send_eeg_packet(void)
@@ -93,13 +147,25 @@ static void send_eeg_packet(void)
         return;
     }
 
-    send_encrypted_eeg(sock, &destination, false);
-    send_encrypted_eeg(sock, &destination, true);
+    send_eeg_stream(sock, &destination, false);  /* Ascon */
+    send_eeg_stream(sock, &destination, true);   /* AES-GCM */
     close(sock);
 }
 
 void app_main(void)
 {
+
+    const size_t eeg_stream_bytes =
+    (uintptr_t)eeg_stream_80_end - (uintptr_t)eeg_stream_80_start;
+
+    if (eeg_stream_bytes != 80u * sizeof(eeg_payload)) {
+        printf("FAIL: unexpected EEG stream size: %zu bytes\n", eeg_stream_bytes);
+        return;
+    }
+
+    printf("EEG stream: %zu bytes, %zu windows\n",
+        eeg_stream_bytes, eeg_stream_bytes / sizeof(eeg_payload));
+
     puts("\n=== Ascon-AEAD128 ===");
     const int ascon_result = run_ascon_tests();
     printf("Ascon test suite: %s\n", ascon_result == 0 ? "PASS" : "FAIL");
