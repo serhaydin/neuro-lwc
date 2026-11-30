@@ -15,6 +15,8 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "driver/uart.h"
+#include "esp_err.h"
 
 _Static_assert(sizeof(eeg_payload) == 128,
                "EEG payload must be 128 bytes");
@@ -28,6 +30,24 @@ extern const uint8_t eeg_stream_80_start[]
 
 extern const uint8_t eeg_stream_80_end[]
     __asm__("_binary_eeg_stream_80_bin_end");
+
+
+static void init_eeg_uart(int tx_pin, int rx_pin)
+{
+    const uart_config_t config = {
+        .baud_rate = 115200,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+
+    ESP_ERROR_CHECK(uart_param_config(UART_NUM_2, &config));
+    ESP_ERROR_CHECK(uart_set_pin(UART_NUM_2, tx_pin, rx_pin,
+                                UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_2, 256, 0, 0, NULL, 0));
+}
 
 static void send_encrypted_eeg(int sock,
                                const struct sockaddr_in *destination,
@@ -152,8 +172,35 @@ static void send_eeg_packet(void)
     close(sock);
 }
 
+static void run_eeg_uart_test(void)
+{
+    init_eeg_uart(UART_PIN_NO_CHANGE, 16);
+
+    char line[32];
+    size_t length = 0;
+
+    while (1) {
+        char byte;
+        if (uart_read_bytes(UART_NUM_2, &byte, 1, portMAX_DELAY) != 1) {
+            continue;
+        }
+
+        if (byte == '\n') {
+            line[length] = '\0';
+            if (strcmp(line, "EEG_TEST") == 0) {
+                puts("RX: EEG_TEST");
+            }
+            length = 0;
+        } else if (length < sizeof(line) - 1) {
+            line[length++] = byte;
+        }
+    }
+}
+
 void app_main(void)
 {
+
+    run_eeg_uart_test();
 
     const size_t eeg_stream_bytes =
     (uintptr_t)eeg_stream_80_end - (uintptr_t)eeg_stream_80_start;

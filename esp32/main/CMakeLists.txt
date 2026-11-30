@@ -17,6 +17,7 @@ idf_component_register(
     PRIV_REQUIRES
         mbedtls esp_timer protocol_examples_common
         nvs_flash esp_netif esp_event esp_hw_support lwip
+        esp_driver_uart
 )
 
 set_source_files_properties("${REPO_ROOT}/test_ascon.c" PROPERTIES
