@@ -24,7 +24,7 @@ enum {
     EEG_WINDOW_BYTES = 128,
     EEG_WINDOWS_PER_RUN = 80,
     EEG_UART_HEADER_BYTES = 4,
-    EEG_TOTAL_FRAMES = 2 * EEG_WINDOWS_PER_RUN,
+    EEG_TOTAL_FRAMES = EEG_WINDOWS_PER_RUN,
 };
 
 extern const uint8_t eeg_stream_80_start[]
@@ -69,7 +69,7 @@ static void eeg_uart_tx_task(void *arg)
     for (unsigned index = 0; index < EEG_TOTAL_FRAMES; ++index) {
         ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
 
-        const unsigned window = index % EEG_WINDOWS_PER_RUN;
+        const unsigned window = index;
         frame[3] = (uint8_t)index;
         memcpy(frame + EEG_UART_HEADER_BYTES,
                eeg_stream_80_start + window * EEG_WINDOW_BYTES,
