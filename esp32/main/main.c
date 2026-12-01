@@ -17,6 +17,7 @@
 #include "freertos/task.h"
 #include "driver/uart.h"
 #include "esp_err.h"
+#include "driver/gpio.h"
 
 _Static_assert(sizeof(eeg_payload) == 128,
                "EEG payload must be 128 bytes");
@@ -24,13 +25,6 @@ _Static_assert(sizeof(eeg_payload) == 128,
 int run_ascon_tests(void);
 int run_aes_gcm_tests(void);
 int run_crypto_benchmark(void);
-
-extern const uint8_t eeg_stream_80_start[]
-    __asm__("_binary_eeg_stream_80_bin_start");
-
-extern const uint8_t eeg_stream_80_end[]
-    __asm__("_binary_eeg_stream_80_bin_end");
-
 
 static void init_eeg_uart(int tx_pin, int rx_pin)
 {
@@ -46,10 +40,10 @@ static void init_eeg_uart(int tx_pin, int rx_pin)
     ESP_ERROR_CHECK(uart_param_config(UART_NUM_2, &config));
     ESP_ERROR_CHECK(uart_set_pin(UART_NUM_2, tx_pin, rx_pin,
                                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
-    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_2, 256, 0, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_2, 1024, 0, 0, NULL, 0));
 }
 
-static void send_encrypted_eeg(int sock,
+static bool send_encrypted_eeg(int sock,
                                const struct sockaddr_in *destination,
                                bool use_aes,
                                uint32_t sequence,
@@ -94,7 +88,7 @@ static void send_encrypted_eeg(int sock,
 
     if (!encrypted) {
         printf("%s EEG encryption failed\n", name);
-        return;
+        return false;
     }
 
     const size_t packet_len = HEADER_BYTES + nonce_len + ciphertext_len;
@@ -104,45 +98,98 @@ static void send_encrypted_eeg(int sock,
     if (sent < 0) {
         perror("sendto");
     }
+
+    return sent == (int)packet_len;
 }
 
-static void notify_eeg_tick(void *arg)
+enum {
+    EEG_WINDOWS_PER_RUN = 80,
+    EEG_UART_HEADER_BYTES = 4,
+    EEG_TOTAL_FRAMES = 2 * EEG_WINDOWS_PER_RUN,
+};
+
+static bool read_eeg_frame(uint8_t *frame, size_t frame_bytes,
+                           unsigned expected_index)
 {
-    xTaskNotifyGive((TaskHandle_t)arg);
-}
+    size_t received = 0;
 
-static void send_eeg_stream(int sock,
-                            const struct sockaddr_in *destination,
-                            bool use_aes)
-{
-    const char *name = use_aes ? "AES-GCM" : "Ascon";
-    uint8_t nonce_prefix[ASCON_AEAD_NONCE_BYTES - sizeof(uint32_t)];
-    esp_fill_random(nonce_prefix, sizeof(nonce_prefix));
+    if (expected_index == 0) {
+    uint32_t header = 0;
+    unsigned scanned = 0;
 
-    const esp_timer_create_args_t timer_args = {
-        .callback = notify_eeg_tick,
-        .arg = xTaskGetCurrentTaskHandle(),
-        .dispatch_method = ESP_TIMER_TASK,
-        .name = "eeg_pace",
-    };
-    esp_timer_handle_t timer;
+    do {
+            uint8_t byte;
+            if (uart_read_bytes(UART_NUM_2, &byte, 1,
+                                pdMS_TO_TICKS(30000)) != 1) {
+                puts("UART timeout waiting for EEG frame 0");
+                return false;
+            }
 
-    printf("%s: starting 80-window stream\n", name);
-    ulTaskNotifyTake(pdTRUE, 0);
-    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &timer));
-    ESP_ERROR_CHECK(esp_timer_start_periodic(timer, 62500));
+            header = (header << 8) | byte;
+            ++scanned;
+        } while (header != UINT32_C(0x45454700));  // 'E', 'E', 'G', 0
 
-    for (uint32_t seq = 0; seq < 80; ++seq) {
-        ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
-
-        const uint8_t *window =
-            eeg_stream_80_start + seq * sizeof(eeg_payload);
-        send_encrypted_eeg(sock, destination, use_aes, seq, window, nonce_prefix);
+        memcpy(frame, "EEG", 3);
+        frame[3] = 0;
+        received = 4;
+        printf("UART synced to frame 0, skipped %u bytes\n", scanned - 4);
     }
 
-    ESP_ERROR_CHECK(esp_timer_stop(timer));
-    ESP_ERROR_CHECK(esp_timer_delete(timer));
-    printf("%s: finished processing 80 windows\n", name);
+    while (received < frame_bytes) {
+
+        const int count = uart_read_bytes(
+            UART_NUM_2, frame + received, frame_bytes - received, pdMS_TO_TICKS(1500));
+
+        if (count <= 0) {
+            printf("UART read failed at frame %u\n", expected_index);
+            return false;
+        }
+        received += (size_t)count;
+    }
+
+    if (memcmp(frame, "EEG", 3) != 0 || frame[3] != expected_index) {
+        printf("Invalid UART frame at index %u\n", expected_index);
+        return false;
+    }
+    return true;
+}
+
+static void forward_uart_eeg(int sock, const struct sockaddr_in *destination)
+{
+    uint8_t frame[EEG_UART_HEADER_BYTES + sizeof(eeg_payload)];
+    uint8_t nonce_prefix[ASCON_AEAD_NONCE_BYTES - sizeof(uint32_t)];
+
+    unsigned udp_sent = 0;
+
+    for (unsigned index = 0; index < EEG_TOTAL_FRAMES; ++index) {
+        if (!read_eeg_frame(frame, sizeof(frame), index)) {
+            return;
+        }
+
+        if (index == 0) {
+            ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, 0));
+        }
+
+        const bool use_aes = index >= EEG_WINDOWS_PER_RUN;
+        const uint32_t sequence = index % EEG_WINDOWS_PER_RUN;
+
+        if (sequence == 0) {
+            esp_fill_random(nonce_prefix, sizeof(nonce_prefix));
+        }
+
+        if (send_encrypted_eeg(sock, destination, use_aes, sequence, frame + EEG_UART_HEADER_BYTES, nonce_prefix)) {
+                ++udp_sent;
+        }
+    }
+    printf("UDP accepted locally: %u/%u\n",
+       udp_sent, (unsigned)EEG_TOTAL_FRAMES);
+
+    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, 1));
+    if (udp_sent != EEG_TOTAL_FRAMES) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, 0));
+    }
+    puts("UART EEG frames received: 160/160");
 }
 
 static void send_eeg_packet(void)
@@ -167,51 +214,18 @@ static void send_eeg_packet(void)
         return;
     }
 
-    send_eeg_stream(sock, &destination, false);  /* Ascon */
-    send_eeg_stream(sock, &destination, true);   /* AES-GCM */
-    close(sock);
-}
-
-static void run_eeg_uart_test(void)
-{
     init_eeg_uart(UART_PIN_NO_CHANGE, 16);
-
-    char line[32];
-    size_t length = 0;
-
-    while (1) {
-        char byte;
-        if (uart_read_bytes(UART_NUM_2, &byte, 1, portMAX_DELAY) != 1) {
-            continue;
-        }
-
-        if (byte == '\n') {
-            line[length] = '\0';
-            if (strcmp(line, "EEG_TEST") == 0) {
-                puts("RX: EEG_TEST");
-            }
-            length = 0;
-        } else if (length < sizeof(line) - 1) {
-            line[length++] = byte;
-        }
-    }
+    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, 1));
+    puts("UART ready: start the measurement ESP32");
+    forward_uart_eeg(sock, &destination);
+    close(sock);
 }
 
 void app_main(void)
 {
-
-    run_eeg_uart_test();
-
-    const size_t eeg_stream_bytes =
-    (uintptr_t)eeg_stream_80_end - (uintptr_t)eeg_stream_80_start;
-
-    if (eeg_stream_bytes != 80u * sizeof(eeg_payload)) {
-        printf("FAIL: unexpected EEG stream size: %zu bytes\n", eeg_stream_bytes);
-        return;
-    }
-
-    printf("EEG stream: %zu bytes, %zu windows\n",
-        eeg_stream_bytes, eeg_stream_bytes / sizeof(eeg_payload));
+    ESP_ERROR_CHECK(gpio_reset_pin(GPIO_NUM_18));
+    ESP_ERROR_CHECK(gpio_set_direction(GPIO_NUM_18, GPIO_MODE_OUTPUT));
+    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, 0));
 
     puts("\n=== Ascon-AEAD128 ===");
     const int ascon_result = run_ascon_tests();

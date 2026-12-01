@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/uart.h"
+#include <string.h>
 
 static uint16_t ina219_read_register(i2c_master_dev_handle_t device,
                                     uint8_t reg)
@@ -19,15 +20,74 @@ static uint16_t ina219_read_register(i2c_master_dev_handle_t device,
     return ((uint16_t)bytes[0] << 8) | bytes[1];
 }
 
+enum {
+    EEG_WINDOW_BYTES = 128,
+    EEG_WINDOWS_PER_RUN = 80,
+    EEG_UART_HEADER_BYTES = 4,
+    EEG_TOTAL_FRAMES = 2 * EEG_WINDOWS_PER_RUN,
+};
+
+extern const uint8_t eeg_stream_80_start[]
+    __asm__("_binary_eeg_stream_80_bin_start");
+extern const uint8_t eeg_stream_80_end[]
+    __asm__("_binary_eeg_stream_80_bin_end");
+
+static void notify_eeg_tick(void *arg)
+{
+    xTaskNotifyGive((TaskHandle_t)arg);
+}
+
 static void eeg_uart_tx_task(void *arg)
 {
     (void)arg;
-    static const char message[] = "EEG_TEST\n";
 
-    while (1) {
-        uart_write_bytes(UART_NUM_2, message, sizeof(message) - 1);
-        vTaskDelay(pdMS_TO_TICKS(1000));
+    const size_t stream_bytes =
+        (uintptr_t)eeg_stream_80_end - (uintptr_t)eeg_stream_80_start;
+
+    if (stream_bytes != EEG_WINDOWS_PER_RUN * EEG_WINDOW_BYTES) {
+        printf("Unexpected EEG file size: %zu bytes\n", stream_bytes);
+        vTaskDelete(NULL);
+        return;
     }
+
+    const esp_timer_create_args_t timer_args = {
+        .callback = notify_eeg_tick,
+        .arg = xTaskGetCurrentTaskHandle(),
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "eeg_uart_pace",
+    };
+    esp_timer_handle_t timer;
+
+    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(timer, 62500));
+
+    uint8_t frame[EEG_UART_HEADER_BYTES + EEG_WINDOW_BYTES] = {
+        'E', 'E', 'G', 0
+    };
+    unsigned sent_frames = 0;
+
+    for (unsigned index = 0; index < EEG_TOTAL_FRAMES; ++index) {
+        ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
+
+        const unsigned window = index % EEG_WINDOWS_PER_RUN;
+        frame[3] = (uint8_t)index;
+        memcpy(frame + EEG_UART_HEADER_BYTES,
+               eeg_stream_80_start + window * EEG_WINDOW_BYTES,
+               EEG_WINDOW_BYTES);
+
+        if (uart_write_bytes(UART_NUM_2, frame, sizeof(frame))
+                != (int)sizeof(frame)) {
+            printf("UART write failed at frame %u\n", index);
+            break;
+        }
+        ++sent_frames;
+    }
+
+    ESP_ERROR_CHECK(esp_timer_stop(timer));
+    ESP_ERROR_CHECK(esp_timer_delete(timer));
+    printf("UART EEG frames sent: %u/%u\n",
+           sent_frames, (unsigned)EEG_TOTAL_FRAMES);
+    vTaskDelete(NULL);
 }
 
 static void init_eeg_uart(int tx_pin, int rx_pin)
