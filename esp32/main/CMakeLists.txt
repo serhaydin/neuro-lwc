@@ -4,7 +4,7 @@ set(sources "main.c")
 set(includes "${REPO_ROOT}")
 set(requirements
     protocol_examples_common nvs_flash esp_netif esp_event
-    esp_hw_support lwip esp_driver_uart esp_driver_gpio
+    esp_hw_support lwip esp_driver_uart esp_driver_gpio esp_timer heap
 )
 
 idf_build_get_property(EEG_MODE NEURO_EEG_MODE)

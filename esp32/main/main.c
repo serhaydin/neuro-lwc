@@ -15,6 +15,9 @@
 #include "esp_err.h"
 #include "driver/gpio.h"
 #include "sdkconfig.h"
+#include <inttypes.h>
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
 
 #if defined(EEG_MODE_ASCON)
 #include "ascon_aead.h"
@@ -63,8 +66,11 @@ static void init_eeg_uart(int tx_pin, int rx_pin)
 
 static bool send_eeg_window(int sock, const struct sockaddr_in *destination,
                             uint32_t sequence, const uint8_t *payload,
-                            const uint8_t *nonce_prefix)
+                            const uint8_t *nonce_prefix,
+                            int64_t *encrypt_us)
 {
+    *encrypt_us = -1;
+
     uint8_t packet[EEG_UDP_HEADER_BYTES + EEG_NONCE_BYTES +
                    EEG_WINDOW_BYTES + EEG_TAG_BYTES] = {0};
 
@@ -88,6 +94,10 @@ static bool send_eeg_window(int sock, const struct sockaddr_in *destination,
     memcpy(nonce, nonce_prefix, prefix_size);
     memcpy(nonce + prefix_size, &sequence_be, sizeof(sequence_be));
 
+
+
+const int64_t encrypt_start_us = esp_timer_get_time();
+
 #if defined(EEG_MODE_ASCON)
     const bool encrypted = ascon_aead_encrypt(
         ciphertext, EEG_WINDOW_BYTES + EEG_TAG_BYTES, &ciphertext_size,
@@ -99,12 +109,12 @@ static bool send_eeg_window(int sock, const struct sockaddr_in *destination,
         payload, EEG_WINDOW_BYTES, packet, EEG_UDP_HEADER_BYTES,
         test_key, nonce) == AES_GCM_OK;
 #endif
-
+const int64_t elapsed_us = esp_timer_get_time() - encrypt_start_us;
     if (!encrypted) {
         printf("Encryption failed at frame %lu\n", (unsigned long)sequence);
         return false;
     }
-
+*encrypt_us = elapsed_us;
     const size_t packet_size =
         EEG_UDP_HEADER_BYTES + EEG_NONCE_BYTES + ciphertext_size;
 #endif
@@ -168,6 +178,8 @@ static void forward_uart_eeg(int sock, const struct sockaddr_in *destination)
 {
     uint8_t frame[EEG_UART_HEADER_BYTES + EEG_WINDOW_BYTES];
     unsigned udp_sent = 0;
+    int64_t encrypt_us[EEG_WINDOWS_PER_RUN];
+    const size_t heap_before_bytes = heap_caps_get_free_size(MALLOC_CAP_8BIT);
 
 #if defined(EEG_MODE_BASELINE)
     const uint8_t *nonce_prefix = NULL;
@@ -186,12 +198,22 @@ static void forward_uart_eeg(int sock, const struct sockaddr_in *destination)
         }
 
         if (send_eeg_window(sock, destination, index,
-                            frame + EEG_UART_HEADER_BYTES, nonce_prefix)) {
+                    frame + EEG_UART_HEADER_BYTES, nonce_prefix,
+                    &encrypt_us[index])) {
             ++udp_sent;
         }
     }
 
     ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, 1));
+    const size_t heap_after_bytes = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+
+    puts("mode,sequence,encrypt_us");
+    for (unsigned index = 0; index < EEG_WINDOWS_PER_RUN; ++index) {
+        printf("%s,%u,%" PRId64 "\n", EEG_MODE_NAME, index, encrypt_us[index]);
+    }
+
+    puts("mode,heap_before_bytes,heap_after_bytes");
+    printf("%s,%zu,%zu\n", EEG_MODE_NAME, heap_before_bytes, heap_after_bytes);
     printf("%s: UART EEG frames received: %u/%u\n",
            EEG_MODE_NAME, (unsigned)EEG_WINDOWS_PER_RUN,
            (unsigned)EEG_WINDOWS_PER_RUN);
