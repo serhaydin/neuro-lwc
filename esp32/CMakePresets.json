@@ -31,7 +31,8 @@
       "binaryDir": "${sourceDir}/build/stream-ascon",
       "cacheVariables": {
         "SDKCONFIG": "${sourceDir}/sdkconfig",
-        "EEG_MODE": "ascon"
+        "EEG_MODE": "ascon",
+        "IDF_TARGET": "esp32"
       },
       "vendor": {
         "espressif/vscode-esp-idf": {

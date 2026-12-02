@@ -1,0 +1,2 @@
+mode,expected,udp_received,verified,uart_received,udp_sent,report_received,power_status,result
+baseline,80,80,80,80,80,1,COMPLETE,PASS
