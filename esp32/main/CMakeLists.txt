@@ -37,4 +37,5 @@ string(REPLACE "-" "_" mode_macro "${mode_macro}")
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     EEG_MODE_${mode_macro}=1
     EEG_MODE_NAME="${EEG_MODE}"
+    EEG_UART_SEQUENCE_BYTES=2
 )

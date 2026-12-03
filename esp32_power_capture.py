@@ -80,10 +80,24 @@ class PowerCapture:
         if self.after is not None:
             yield self.after
 
+    def active_bounds_ms(self):
+        return (
+            (self.before[0] + self.active[0][0]) / 2,
+            (self.active[-1][0] + self.after[0]) / 2,
+        )
+
+    def covers(self, expected_duration_ms):
+        if not self.complete:
+            return False
+        start_ms, end_ms = self.active_bounds_ms()
+        timestamps = [row[0] for row in self.rows()]
+        return abs(end_ms - start_ms - expected_duration_ms) <= 250 and all(
+            right - left <= 150 for left, right in zip(timestamps, timestamps[1:])
+        )
+
     def energy_row(self):
         first, last = self.active[0], self.active[-1]
-        start_ms = (self.before[0] + first[0]) / 2
-        end_ms = (last[0] + self.after[0]) / 2
+        start_ms, end_ms = self.active_bounds_ms()
 
         area_mw_ms = (first[0] - start_ms) * first[4]
         for left, right in zip(self.active, self.active[1:]):

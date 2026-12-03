@@ -9,6 +9,7 @@
 #include "freertos/task.h"
 #include "driver/uart.h"
 #include <string.h>
+#include "eeg_benchmark_uart.h"
 
 static uint16_t ina219_read_register(i2c_master_dev_handle_t device,
                                     uint8_t reg)
@@ -21,32 +22,55 @@ static uint16_t ina219_read_register(i2c_master_dev_handle_t device,
 }
 
 enum {
-    EEG_WINDOW_BYTES = 128,
-    EEG_WINDOWS_PER_RUN = 80,
-    EEG_UART_HEADER_BYTES = 4,
-    EEG_TOTAL_FRAMES = EEG_WINDOWS_PER_RUN,
+    USB_BATCH_WINDOWS = 16,
+    USB_REFILL_WINDOWS = 8,
 };
-
-extern const uint8_t eeg_stream_80_start[]
-    __asm__("_binary_eeg_stream_80_bin_start");
-extern const uint8_t eeg_stream_80_end[]
-    __asm__("_binary_eeg_stream_80_bin_end");
 
 static void notify_eeg_tick(void *arg)
 {
     xTaskNotifyGive((TaskHandle_t)arg);
 }
 
-static void eeg_uart_tx_task(void *arg)
+static bool send_uart_marker(const char *tag, uint32_t count)
 {
-    (void)arg;
+    uint8_t marker[8] = {
+        tag[0], tag[1], tag[2], tag[3],
+        (uint8_t)(count >> 24), (uint8_t)(count >> 16),
+        (uint8_t)(count >> 8), (uint8_t)count,
+    };
+    return uart_write_bytes(UART_NUM_2, marker, sizeof(marker)) == (int)sizeof(marker);
+}
 
-    const size_t stream_bytes =
-        (uintptr_t)eeg_stream_80_end - (uintptr_t)eeg_stream_80_start;
+static void stream_from_usb(void)
+{
+    uint8_t command[8];
+    puts("EEG_READY");
+    if (uart_read_bytes(UART_NUM_0, command, sizeof(command), portMAX_DELAY)
+            != (int)sizeof(command) || memcmp(command, "EEG1", 4) != 0) {
+        puts("EEG_ERROR,bad_start");
+        return;
+    }
 
-    if (stream_bytes != EEG_WINDOWS_PER_RUN * EEG_WINDOW_BYTES) {
-        printf("Unexpected EEG file size: %zu bytes\n", stream_bytes);
-        vTaskDelete(NULL);
+    const uint32_t windows =
+        ((uint32_t)command[4] << 24) | ((uint32_t)command[5] << 16) |
+        ((uint32_t)command[6] << 8) | command[7];
+    if (windows == 0 || windows > UINT16_MAX + UINT32_C(1)) {
+        puts("EEG_ERROR,bad_window_count");
+        return;
+    }
+
+    uint8_t frame[EEG_UART_HEADER_BYTES + EEG_WINDOW_BYTES];
+    uint8_t *payload = frame + EEG_UART_HEADER_BYTES;
+    uint32_t requested = windows < USB_BATCH_WINDOWS ? windows : USB_BATCH_WINDOWS;
+    printf("EEG_PULL,%" PRIu32 "\n", requested);
+
+    if (uart_read_bytes(UART_NUM_0, payload, EEG_WINDOW_BYTES, pdMS_TO_TICKS(5000))
+            != EEG_WINDOW_BYTES) {
+        puts("EEG_ERROR,no_initial_data");
+        return;
+    }
+    if (!send_uart_marker("RUN1", windows)) {
+        puts("EEG_ERROR,uart_start");
         return;
     }
 
@@ -57,36 +81,49 @@ static void eeg_uart_tx_task(void *arg)
         .name = "eeg_uart_pace",
     };
     esp_timer_handle_t timer;
-
     ESP_ERROR_CHECK(esp_timer_create(&timer_args, &timer));
-    ESP_ERROR_CHECK(esp_timer_start_periodic(timer, 62500));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(timer, EEG_WINDOW_PERIOD_US));
 
-    uint8_t frame[EEG_UART_HEADER_BYTES + EEG_WINDOW_BYTES] = {
-        'E', 'E', 'G', 0
-    };
-    unsigned sent_frames = 0;
-
-    for (unsigned index = 0; index < EEG_TOTAL_FRAMES; ++index) {
-        ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
-
-        const unsigned window = index;
-        frame[3] = (uint8_t)index;
-        memcpy(frame + EEG_UART_HEADER_BYTES,
-               eeg_stream_80_start + window * EEG_WINDOW_BYTES,
-               EEG_WINDOW_BYTES);
-
-        if (uart_write_bytes(UART_NUM_2, frame, sizeof(frame))
-                != (int)sizeof(frame)) {
-            printf("UART write failed at frame %u\n", index);
+    uint32_t sent = 0;
+    while (sent < windows) {
+        if (ulTaskNotifyTake(pdTRUE, portMAX_DELAY) != 1) {
+            printf("EEG_ERROR,missed_tick,%" PRIu32 "\n", sent);
             break;
         }
-        ++sent_frames;
+        if (sent != 0 &&
+                uart_read_bytes(UART_NUM_0, payload, EEG_WINDOW_BYTES, 0)
+                    != EEG_WINDOW_BYTES) {
+            printf("EEG_ERROR,usb_underrun,%" PRIu32 "\n", sent);
+            break;
+        }
+        eeg_uart_write_header(frame, (uint16_t)sent);
+        if (uart_write_bytes(UART_NUM_2, frame, sizeof(frame)) != (int)sizeof(frame)) {
+            printf("EEG_ERROR,uart_write,%" PRIu32 "\n", sent);
+            break;
+        }
+        ++sent;
+
+        if (requested < windows && requested - sent <= USB_REFILL_WINDOWS) {
+            const uint32_t remaining = windows - requested;
+            const uint32_t refill = remaining < USB_BATCH_WINDOWS ? remaining : USB_BATCH_WINDOWS;
+            printf("EEG_PULL,%" PRIu32 "\n", refill);
+            requested += refill;
+        }
     }
 
     ESP_ERROR_CHECK(esp_timer_stop(timer));
     ESP_ERROR_CHECK(esp_timer_delete(timer));
-    printf("UART EEG frames sent: %u/%u\n",
-           sent_frames, (unsigned)EEG_TOTAL_FRAMES);
+    if (!send_uart_marker("END1", sent)) {
+        puts("EEG_ERROR,uart_end");
+        return;
+    }
+    printf("EEG_DONE,%" PRIu32 ",%" PRIu32 "\n", sent, windows);
+}
+
+static void eeg_uart_tx_task(void *arg)
+{
+    (void)arg;
+    stream_from_usb();
     vTaskDelete(NULL);
 }
 
@@ -145,9 +182,10 @@ void app_main(void)
     puts("elapsed_ms,bus_v,shunt_uv,current_ma,power_mw,idle_active");
 
 
+    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0, 4096, 0, 0, NULL, 0));
     init_eeg_uart(17, UART_PIN_NO_CHANGE);
 
-    if (xTaskCreate(eeg_uart_tx_task, "eeg_uart_tx", 2048, NULL, 2, NULL) != pdPASS) {
+    if (xTaskCreate(eeg_uart_tx_task, "eeg_uart_tx", 4096, NULL, 2, NULL) != pdPASS) {
         ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
     }
 

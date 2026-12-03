@@ -18,6 +18,7 @@
 #include <inttypes.h>
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
+#include "eeg_benchmark_uart.h"
 
 #if defined(CONFIG_HEAP_TRACING_STANDALONE) && !defined(EEG_MODE_BASELINE)
 #define EEG_RAM_PILOT_ENABLED 1
@@ -46,10 +47,8 @@
 #endif
 
 enum {
-    EEG_WINDOW_BYTES = 128,
-    EEG_WINDOWS_PER_RUN = 80,
-    EEG_UART_HEADER_BYTES = 4,
     EEG_UDP_HEADER_BYTES = 12,
+    BENCHMARK_LATENCIES_PER_CHUNK = 48,
 };
 
 static struct {
@@ -248,102 +247,128 @@ const int64_t elapsed_us = esp_timer_get_time() - encrypt_start_us;
     return sent == (int)packet_size;
 }
 
-static bool read_eeg_frame(uint8_t *frame, size_t frame_bytes,
-                           unsigned expected_index)
+static uint32_t read_be32(const uint8_t bytes[4])
 {
-    size_t received = 0;
-
-    if (expected_index == 0) {
-    uint32_t header = 0;
-    unsigned scanned = 0;
-
-    do {
-            uint8_t byte;
-            if (uart_read_bytes(UART_NUM_2, &byte, 1,
-                                pdMS_TO_TICKS(30000)) != 1) {
-                puts("UART timeout waiting for EEG frame 0");
-                return false;
-            }
-
-            header = (header << 8) | byte;
-            ++scanned;
-        } while (header != UINT32_C(0x45454700));  // 'E', 'E', 'G', 0
-
-        memcpy(frame, "EEG", 3);
-        frame[3] = 0;
-        received = 4;
-        printf("UART synced to frame 0, skipped %u bytes\n", scanned - 4);
-    }
-
-    while (received < frame_bytes) {
-
-        const int count = uart_read_bytes(
-            UART_NUM_2, frame + received, frame_bytes - received, pdMS_TO_TICKS(1500));
-
-        if (count <= 0) {
-            printf("UART read failed at frame %u\n", expected_index);
-            return false;
-        }
-        received += (size_t)count;
-    }
-
-    if (memcmp(frame, "EEG", 3) != 0 || frame[3] != expected_index) {
-        printf("Invalid UART frame at index %u\n", expected_index);
-        return false;
-    }
-    return true;
+    return ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
+           ((uint32_t)bytes[2] << 8) | bytes[3];
 }
 
-static void send_benchmark_report(int sock, const struct sockaddr_in *destination,
-                                  const int64_t *encrypt_us, unsigned uart_received,
-                                  unsigned udp_sent, size_t heap_before_bytes,
-                                  size_t heap_after_bytes)
+static bool read_uart_exact(uint8_t *data, size_t length, TickType_t timeout)
 {
-    static char report[1280];
+    return uart_read_bytes(UART_NUM_2, data, length, timeout) == (int)length;
+}
 
-    int written = snprintf(
-        report, sizeof(report),
-        "BENCH1,%s,%u,%u,%zu,%zu,%u,%u,%u,%zu,%zu,%u",
-        EEG_MODE_NAME, uart_received, udp_sent,
-        heap_before_bytes, heap_after_bytes,
-        (unsigned)ram_report.available,
-        (unsigned)ram_report.encrypted,
-        ram_report.stack_used_bytes,
-        ram_report.heap_allocations,
-        ram_report.heap_allocated_bytes,
-        (unsigned)ram_report.heap_bytes_complete);
-
-    if (written < 0 || (size_t)written >= sizeof(report)) {
-        puts("Benchmark report header did not fit");
-        return;
-    }
-
-    size_t used = (size_t)written;
-    for (unsigned index = 0; index < uart_received; ++index) {
-        written = snprintf(report + used, sizeof(report) - used,
-                           ",%" PRId64, encrypt_us[index]);
-        if (written < 0 || (size_t)written >= sizeof(report) - used) {
-            puts("Benchmark report did not fit");
-            return;
-        }
-        used += (size_t)written;
-    }
-
-    const int sent = sendto(sock, report, used, 0,
-                            (const struct sockaddr *)destination,
-                            sizeof(*destination));
-    if (sent != (int)used) {
+static void send_report_datagram(int sock, const struct sockaddr_in *destination,
+                                 const char *report, size_t length)
+{
+    if (sendto(sock, report, length, 0, (const struct sockaddr *)destination,
+               sizeof(*destination)) != (int)length) {
         perror("sendto benchmark report");
     }
 }
 
+static void send_debug_stage(int sock, const struct sockaddr_in *destination,
+                             const char *stage)
+{
+    char message[64];
+    const int length = snprintf(message, sizeof(message), "BENCHDBG,%s", stage);
+    if (length > 0 && (size_t)length < sizeof(message)) {
+        send_report_datagram(sock, destination, message, (size_t)length);
+    }
+}
+
+static void send_latency_chunk(int sock, const struct sockaddr_in *destination,
+                               unsigned expected, unsigned first,
+                               const int64_t *latencies, unsigned count)
+{
+    static char report[1280];
+    int written = snprintf(report, sizeof(report), "BENCHL,%s,%u,%u",
+                           EEG_MODE_NAME, expected, first);
+    if (written < 0 || (size_t)written >= sizeof(report)) {
+        puts("Invalid latency header");
+        return;
+    }
+
+    size_t used = (size_t)written;
+    for (unsigned index = 0; index < count; ++index) {
+        written = snprintf(report + used, sizeof(report) - used,
+                           ",%+020" PRId64, latencies[index]);
+        if (written < 0 || (size_t)written >= sizeof(report) - used) {
+            puts("Latency report did not fit");
+            return;
+        }
+        used += (size_t)written;
+    }
+    send_report_datagram(sock, destination, report, used);
+}
+
+static void send_benchmark_summary(int sock, const struct sockaddr_in *destination,
+                                   unsigned expected, unsigned uart_received,
+                                   unsigned udp_sent, bool end_ok,
+                                   size_t heap_before, size_t heap_after)
+{
+    char report[256];
+    const int length = snprintf(
+        report, sizeof(report),
+        "BENCH3,%s,%u,%u,%u,%u,%zu,%zu,%u,%u,%u,%zu,%zu,%u",
+        EEG_MODE_NAME, expected, uart_received, udp_sent, (unsigned)end_ok,
+        heap_before, heap_after, (unsigned)ram_report.available,
+        (unsigned)ram_report.encrypted, ram_report.stack_used_bytes,
+        ram_report.heap_allocations, ram_report.heap_allocated_bytes,
+        (unsigned)ram_report.heap_bytes_complete);
+    if (length < 0 || (size_t)length >= sizeof(report)) {
+        puts("Benchmark summary did not fit");
+        return;
+    }
+    send_report_datagram(sock, destination, report, (size_t)length);
+}
+
 static void forward_uart_eeg(int sock, const struct sockaddr_in *destination)
 {
+        uint8_t start[8];
+    uint32_t marker = 0;
+    unsigned bytes_seen = 0;
+    const int64_t deadline_us = esp_timer_get_time() + INT64_C(60000000);
+
+    send_debug_stage(sock, destination, "WAIT_RUN1");
+
+    while (marker != UINT32_C(0x52554E31)) {  // ASCII "RUN1"
+        if (esp_timer_get_time() >= deadline_us) {
+            send_debug_stage(sock, destination, "RUN1_TIMEOUT");
+            return;
+        }
+
+        uint8_t byte;
+        if (read_uart_exact(&byte, 1, pdMS_TO_TICKS(100))) {
+            marker = (marker << 8) | byte;
+            ++bytes_seen;
+        }
+    }
+
+    if (!read_uart_exact(start + 4, 4, pdMS_TO_TICKS(1500))) {
+        send_debug_stage(sock, destination, "RUN1_COUNT_TIMEOUT");
+        return;
+    }
+
+    if (bytes_seen > 4) {
+        send_debug_stage(sock, destination, "RUN1_RESYNC");
+    }
+    send_debug_stage(sock, destination, "RUN1_OK");
+
+    const unsigned expected = read_be32(start + 4);
+    if (expected == 0 || expected > UINT16_MAX + UINT32_C(1)) {
+        puts("Invalid UART window count");
+        return;
+    }
+
     uint8_t frame[EEG_UART_HEADER_BYTES + EEG_WINDOW_BYTES];
-    unsigned udp_sent = 0;
+    int64_t latencies[BENCHMARK_LATENCIES_PER_CHUNK];
+    unsigned pending = 0;
     unsigned uart_received = 0;
-    int64_t encrypt_us[EEG_WINDOWS_PER_RUN];
-    const size_t heap_before_bytes = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    unsigned udp_sent = 0;
+    bool end_ok = false;
+    const TickType_t frame_timeout = pdMS_TO_TICKS(1500);
+    const size_t heap_before = heap_caps_get_free_size(MALLOC_CAP_8BIT);
 
 #if defined(EEG_MODE_BASELINE)
     const uint8_t *nonce_prefix = NULL;
@@ -352,40 +377,57 @@ static void forward_uart_eeg(int sock, const struct sockaddr_in *destination)
     esp_fill_random(nonce_prefix, sizeof(nonce_prefix));
 #endif
 
-    for (unsigned index = 0; index < EEG_WINDOWS_PER_RUN; ++index) {
-        if (!read_eeg_frame(frame, sizeof(frame), index)) {
+    while (true) {
+        const size_t tag_bytes = 4;
+        if (!read_uart_exact(frame, tag_bytes, frame_timeout)) {
+            puts("UART timeout waiting for EEG or END1");
             break;
         }
-        ++uart_received;
-        if (index == 0) {
-            ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, 0));
+
+        if (memcmp(frame, "END1", tag_bytes) == 0) {
+            uint8_t end_count[4];
+            end_ok = read_uart_exact(end_count, sizeof(end_count), frame_timeout) &&
+                     read_be32(end_count) == expected && uart_received == expected;
+            break;
         }
 
-        if (send_eeg_window(sock, destination, index,
-                    frame + EEG_UART_HEADER_BYTES, nonce_prefix,
-                    &encrypt_us[index])) {
+        if (uart_received >= expected || memcmp(frame, "EEG", 3) != 0 ||
+                !read_uart_exact(frame + tag_bytes, sizeof(frame) - tag_bytes, frame_timeout) ||
+                eeg_uart_read_sequence(frame) != uart_received) {
+                                send_debug_stage(sock, destination, "INVALID_UART_FRAME");
+            printf("Invalid UART frame at index %u\n", uart_received);
+            break;
+        }
+
+        if (uart_received == 0) {
+            ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, 0));
+        }
+        if (send_eeg_window(sock, destination, uart_received,
+                            frame + EEG_UART_HEADER_BYTES, nonce_prefix,
+                            &latencies[pending])) {
             ++udp_sent;
+        }
+        ++uart_received;
+        ++pending;
+
+        if (pending == BENCHMARK_LATENCIES_PER_CHUNK && uart_received < expected) {
+            send_latency_chunk(sock, destination, expected, uart_received - pending,
+                               latencies, pending);
+            pending = 0;
         }
     }
 
     ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, 1));
-    const size_t heap_after_bytes = heap_caps_get_free_size(MALLOC_CAP_8BIT);
-
-    send_benchmark_report(sock, destination, encrypt_us, uart_received,
-                        udp_sent, heap_before_bytes, heap_after_bytes);
-
-    puts("mode,sequence,encrypt_us");
-    for (unsigned index = 0; index < uart_received; ++index) {
-        printf("%s,%u,%" PRId64 "\n", EEG_MODE_NAME, index, encrypt_us[index]);
+    const size_t heap_after = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    if (pending != 0) {
+        send_latency_chunk(sock, destination, expected, uart_received - pending,
+                           latencies, pending);
     }
-
-    puts("mode,heap_before_bytes,heap_after_bytes");
-    printf("%s,%zu,%zu\n", EEG_MODE_NAME, heap_before_bytes, heap_after_bytes);
-    printf("%s: UART EEG frames received: %u/%u\n",
-           EEG_MODE_NAME, uart_received,
-           (unsigned)EEG_WINDOWS_PER_RUN);
-    printf("%s: UDP accepted locally: %u/%u\n",
-           EEG_MODE_NAME, udp_sent, (unsigned)EEG_WINDOWS_PER_RUN);
+    send_benchmark_summary(sock, destination, expected, uart_received, udp_sent,
+                           end_ok, heap_before, heap_after);
+    printf("%s: UART %u/%u, UDP %u/%u, END1 %s\n",
+           EEG_MODE_NAME, uart_received, expected, udp_sent, expected,
+           end_ok ? "OK" : "INVALID");
 }
 
 static void send_eeg_packet(void)
@@ -412,7 +454,7 @@ static void send_eeg_packet(void)
 
     init_eeg_uart(UART_PIN_NO_CHANGE, 16);
     ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, 1));
-    puts("UART ready: start the measurement ESP32");
+    puts("UART ready: waiting for RUN1");
     forward_uart_eeg(sock, &destination);
     close(sock);
 }
@@ -421,7 +463,7 @@ void app_main(void)
 {
     ESP_ERROR_CHECK(gpio_reset_pin(GPIO_NUM_18));
     ESP_ERROR_CHECK(gpio_set_direction(GPIO_NUM_18, GPIO_MODE_OUTPUT));
-    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, 0));
+    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, 1));
 
     printf("EEG mode: %s\n", EEG_MODE_NAME);
 
