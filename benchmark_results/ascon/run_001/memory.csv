@@ -1,0 +1,2 @@
+mode,heap_before_bytes,heap_after_bytes,ram_pilot_pass,task_stack_used_bytes,heap_allocations,heap_allocated_bytes,heap_bytes_complete
+ascon,221384,221192,1,872,0,0,1

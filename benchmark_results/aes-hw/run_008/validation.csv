@@ -1,0 +1,2 @@
+mode,expected,udp_received,verified,uart_received,udp_sent,report_received,power_status,result,usb_supplied,measurement_sent,uart_end_ok,serial_error
+aes-hw,57600,57600,57600,57600,57600,1,COMPLETE,PASS,57600,57600,1,

@@ -1,7 +1,14 @@
 #include "ascon_aead.h"
 #include "aes_gcm.h"
 
+#ifdef ESP_PLATFORM
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#else
 #include <windows.h>
+#endif
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,7 +17,11 @@
 #define PAYLOAD_BYTES 128
 #define AAD_BYTES 12
 #define TAG_BYTES 16
+#ifdef ESP_PLATFORM
+#define BATCH_SIZE 100
+#else
 #define BATCH_SIZE 1000
+#endif
 #define ROUNDS 30
 
 typedef int (*crypto_function)(
@@ -88,10 +99,29 @@ static size_t encrypted_lengths[BATCH_SIZE];
 static size_t decrypted_lengths[BATCH_SIZE];
 static int statuses[BATCH_SIZE];
 
-static LARGE_INTEGER frequency;
+static int64_t ticks_per_second;
 
-static LONGLONG ticks(void)
+static int init_timer(void)
 {
+#ifdef ESP_PLATFORM
+    ticks_per_second = 1000000;
+#else
+    LARGE_INTEGER frequency;
+
+    if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) {
+        return 0;
+    }
+
+    ticks_per_second = frequency.QuadPart;
+#endif
+    return 1;
+}
+
+static int64_t ticks(void)
+{
+#ifdef ESP_PLATFORM
+    return esp_timer_get_time();
+#else
     LARGE_INTEGER value;
 
     if (!QueryPerformanceCounter(&value)) {
@@ -100,6 +130,7 @@ static LONGLONG ticks(void)
     }
 
     return value.QuadPart;
+#endif
 }
 
 static void fail(const char *message)
@@ -141,7 +172,7 @@ static void run_batch(
         }
     }
 
-    LONGLONG start = ticks();
+    int64_t start = ticks();
 
     for (size_t i = 0; i < BATCH_SIZE; ++i) {
         statuses[i] = alg->encrypt(
@@ -157,7 +188,7 @@ static void run_batch(
         );
     }
 
-    LONGLONG encrypt_ticks = ticks() - start;
+    int64_t encrypt_ticks = ticks() - start;
 
     for (size_t i = 0; i < BATCH_SIZE; ++i) {
         if (statuses[i] != 0 ||
@@ -182,7 +213,7 @@ static void run_batch(
         );
     }
 
-    LONGLONG decrypt_ticks = ticks() - start;
+    int64_t decrypt_ticks = ticks() - start;
 
     /* Validate every recovered payload outside the timed sections. */
     for (size_t i = 0; i < BATCH_SIZE; ++i) {
@@ -222,9 +253,9 @@ static void run_batch(
     }
 
     double encrypt_s =
-        (double)encrypt_ticks / (double)frequency.QuadPart;
+        (double)encrypt_ticks / (double)ticks_per_second;
     double decrypt_s =
-        (double)decrypt_ticks / (double)frequency.QuadPart;
+        (double)decrypt_ticks / (double)ticks_per_second;
 
     if (encrypt_s <= 0.0 || decrypt_s <= 0.0) {
         fail("Invalid benchmark duration.");
@@ -261,8 +292,7 @@ int main(void)
 
     uint64_t counters[] = {0, 0};
 
-    if (!QueryPerformanceFrequency(&frequency) ||
-        frequency.QuadPart <= 0) {
+    if (!init_timer()) {
         fail("High-resolution timer initialization failed.");
     }
 
@@ -273,16 +303,14 @@ int main(void)
     );
 
     for (int round = 0; round <= ROUNDS; ++round) {
-        /* Alternate order to reduce consistent first/second bias. */
         for (int position = 0; position < 2; ++position) {
             int index = (round + position) % 2;
-
-            run_batch(
-                &algorithms[index],
-                round,
-                &counters[index]
-            );
+            run_batch(&algorithms[index], round, &counters[index]);
         }
+
+        #ifdef ESP_PLATFORM
+            vTaskDelay(2);
+        #endif
     }
 
     if (fflush(stdout) != 0 || ferror(stdout)) {

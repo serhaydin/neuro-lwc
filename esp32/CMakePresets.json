@@ -1,0 +1,100 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "baseline",
+      "displayName": "Baseline EEG",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/stream-baseline",
+      "cacheVariables": {
+        "SDKCONFIG": "${sourceDir}/sdkconfig",
+        "EEG_MODE": "baseline"
+      },
+      "vendor": {
+        "espressif/vscode-esp-idf": {
+          "schemaVersion": 1,
+          "settings": [
+            {
+              "type": "compileArgs",
+              "value": [
+                "-DEEG_MODE=baseline"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ascon",
+      "displayName": "Ascon EEG",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/stream-ascon",
+      "cacheVariables": {
+        "SDKCONFIG": "${sourceDir}/sdkconfig",
+        "EEG_MODE": "ascon",
+        "IDF_TARGET": "esp32"
+      },
+      "vendor": {
+        "espressif/vscode-esp-idf": {
+          "schemaVersion": 1,
+          "settings": [
+            {
+              "type": "compileArgs",
+              "value": [
+                "-DEEG_MODE=ascon"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "aes-sw",
+      "displayName": "AES-SW EEG",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/stream-aes-sw",
+      "cacheVariables": {
+        "SDKCONFIG": "${sourceDir}/build/stream-aes-sw/sdkconfig",
+        "EEG_MODE": "aes-sw",
+        "SDKCONFIG_DEFAULTS": "${sourceDir}/sdkconfig;${sourceDir}/sdkconfig.defaults.aes-sw"
+      },
+      "vendor": {
+        "espressif/vscode-esp-idf": {
+          "schemaVersion": 1,
+          "settings": [
+            {
+              "type": "compileArgs",
+              "value": [
+                "-DEEG_MODE=aes-sw"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "aes-hw",
+      "displayName": "AES-HW EEG",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/stream-aes-hw",
+      "cacheVariables": {
+        "SDKCONFIG": "${sourceDir}/build/stream-aes-hw/sdkconfig",
+        "EEG_MODE": "aes-hw",
+        "SDKCONFIG_DEFAULTS": "${sourceDir}/sdkconfig;${sourceDir}/sdkconfig.defaults.aes-hw"
+      },
+      "vendor": {
+        "espressif/vscode-esp-idf": {
+          "schemaVersion": 1,
+          "settings": [
+            {
+              "type": "compileArgs",
+              "value": [
+                "-DEEG_MODE=aes-hw"
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

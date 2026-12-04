@@ -24,6 +24,7 @@ Install Python dependencies from the repository root:
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install numpy pyedflib
+.\.venv\Scripts\python.exe -m pip install numpy pyedflib pyserial
 ```
 
 ## EEG dataset
@@ -41,6 +42,39 @@ Raw EEG files are excluded from Git and must be supplied separately.
 The default configuration reads four channels at 256 Hz, with
 16 samples per channel in each 62.5 ms window. Each window produces
 a 128-byte EEG payload.
+
+From the repository root, run the following command after placing chb01_01.edf in data/raw/. This generates the 80-window EEG stream embedded by the ESP32 build.
+
+@'
+from pathlib import Path
+
+import numpy as np
+import pyedflib
+
+channels = ("FP1-F7", "F7-T7", "T7-P7", "P7-O1")
+window_count = 80
+samples_per_window = 16
+
+with pyedflib.EdfReader("data/raw/chb01_01.edf") as edf:
+    labels = edf.getSignalLabels()
+    samples = np.stack([
+        edf.readSignal(
+            labels.index(channel),
+            0,
+            window_count * samples_per_window,
+            digital=True,
+        )
+        for channel in channels
+    ])
+
+windows = samples.reshape(len(channels), window_count, samples_per_window)
+payload = windows.transpose(1, 0, 2).astype("<i2").tobytes()
+
+output = Path("data/raw/eeg_stream_80.bin")
+output.write_bytes(payload)
+print(f"Saved {output} ({len(payload)} bytes)")
+'@ | .\.venv\Scripts\python.exe -B -
+
 
 ## Build
 
@@ -467,9 +501,29 @@ the wrapper's reported stack frame.
 The session benchmark retains two AES contexts, one per direction,
 until cleanup. The selected Ascon C path performs no heap allocation.
 
+## ESP32 streaming benchmark
+
+The ESP32 benchmark compares four modes: plaintext (`baseline`),
+Ascon-AEAD128 (`ascon`), software AES-128-GCM (`aes-sw`), and
+hardware-accelerated AES-128-GCM (`aes-hw`).
+
+Each pilot run streams 80 EEG windows over approximately five seconds.
+Each window contains 128 bytes of EEG data. The benchmark records packet
+validation, per-packet encryption latency, and memory measurements.
+An INA219 records board-level power during the active streaming window,
+and the capture script integrates those samples to estimate energy.
+
+All four modes passed the pilot validation with 80 of 80 packets verified.
+Results are stored under `benchmark_results/<mode>/run_<number>/`.
+Complete power captures include `power.csv` and `energy.csv` alongside
+`validation.csv`, `latency.csv`, and `memory.csv`.
+
+Longer, repeated runs are needed to quantify run-to-run variation
+and compare energy consumption across modes.
+
 ## Scope and limitations
 
-- Streaming uses UDP loopback on one Windows computer.
+- The Windows simulation uses UDP loopback on one computer.
 - Host benchmark results do not establish performance on constrained
   hardware.
 - Comparisons depend on implementation, build configuration, context
@@ -484,5 +538,5 @@ until cleanup. The selected Ascon C path performs no heap allocation.
   Their absolute timings represent different execution paths.
 - Session keys are supplied by the parent process. Authenticated
   ECDH/KDF session establishment remains future work.
-- Energy consumption, long-duration behavior, and load performance
-  have not been measured.
+- ESP32 energy measurements cover five-second pilot runs. Long-duration
+  behavior and performance under sustained load remain unmeasured.
