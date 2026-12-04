@@ -2,8 +2,11 @@ import argparse
 import csv
 import socket
 import time
+from contextlib import contextmanager
 from itertools import count
 from pathlib import Path
+from queue import Empty, Queue
+from threading import Event, Thread
 
 import serial
 
@@ -16,6 +19,7 @@ WINDOW_PERIOD_MS = 62.5
 HEADER_BYTES = 12
 TAG_BYTES = 16
 PORT = 65535
+UDP_RECEIVE_BUFFER_BYTES = 1024 * 1024
 
 MEMORY_COLUMNS = [
     "heap_before_bytes", "heap_after_bytes", "ram_pilot_pass",
@@ -103,6 +107,44 @@ def write_csv(folder, name, header, rows):
         writer.writerows(rows)
 
 
+@contextmanager
+def receive_udp():
+    packets = Queue()
+    stop = Event()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, UDP_RECEIVE_BUFFER_BYTES)
+        sock.bind(("0.0.0.0", PORT))
+        sock.settimeout(0.1)
+
+        def receive():
+            delivered = set()
+            while not stop.is_set():
+                try:
+                    packet, peer = sock.recvfrom(2048)
+                    if packet.startswith(b"EGR1") and len(packet) > 12:
+                        token = packet[4:12]
+                        sock.sendto(b"EGA1" + token, peer)
+                        identity = (peer, token)
+                        if identity in delivered:
+                            continue
+                        delivered.add(identity)
+                        packet = packet[12:]
+                except socket.timeout:
+                    continue
+                except OSError as error:
+                    packets.put(error)
+                    return
+                packets.put(packet)
+
+        receiver = Thread(target=receive, name="benchmark-udp-receiver")
+        receiver.start()
+        try:
+            yield packets
+        finally:
+            stop.set()
+            receiver.join()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=("baseline", "ascon", "aes-sw", "aes-hw"))
@@ -137,6 +179,7 @@ def main():
     report = BenchmarkReport(args.mode, windows)
     power = PowerCapture()
     matched = set()
+    seen = set()
     received = 0
     supplied = 0
     usb_done = None
@@ -150,9 +193,7 @@ def main():
     port.port = args.power_port
 
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, port:
-            sock.bind(("0.0.0.0", PORT))
-            sock.settimeout(0.01)
+        with port, receive_udp() as packets:
             print(
                 f"UDP {PORT} ready. Reset measurement ESP32 on {args.power_port}.",
                 flush=True,
@@ -200,15 +241,17 @@ def main():
                     print(f"Streaming {windows} windows ({duration_ms / 1000:g} s).", flush=True)
 
                 if (
-                    usb_done is not None and report.complete
-                    and power.complete and len(matched) == windows
+                    usb_done is not None and len(matched) == windows
+                    and power.complete and report.complete
                 ):
                     break
 
                 try:
-                    packet, _ = sock.recvfrom(2048)
-                except socket.timeout:
+                    packet = packets.get(timeout=0.01)
+                except Empty:
                     continue
+                if isinstance(packet, OSError):
+                    raise packet
                 if packet.startswith(b"BENCHDBG,"):
                     print(packet.decode("ascii", errors="replace"), flush=True)
                     continue
@@ -229,6 +272,7 @@ def main():
                 seq = int.from_bytes(header[:4], "big")
                 if seq >= windows or seq in matched:
                     continue
+                seen.add(seq)
 
                 payload = packet[payload_offset:]
                 if crypto is not None:
@@ -267,6 +311,16 @@ def main():
         ((args.mode, seq, value) for seq, value in sorted(report.latencies.items())),
     )
     write_csv(folder, "power.csv", POWER_COLUMNS, power.rows())
+    write_csv(
+        folder, "missing_sequences.csv", ["sequence", "eeg_status", "latency_missing"],
+        (
+            (seq, "verified" if seq in matched else
+             "received_not_verified" if seq in seen else "not_received",
+             int(seq not in report.latencies))
+            for seq in range(windows)
+            if seq not in matched or seq not in report.latencies
+        ),
+    )
 
     power_ok = power.covers(duration_ms)
     if power_ok:
